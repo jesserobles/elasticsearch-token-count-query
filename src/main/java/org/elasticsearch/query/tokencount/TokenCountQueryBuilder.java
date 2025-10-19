@@ -34,6 +34,7 @@ public class TokenCountQueryBuilder extends AbstractQueryBuilder<TokenCountQuery
     private final String text;
     private Operator operator = Operator.EQ;
     private String analyzer;
+    private Boolean enablePositionIncrements;
 
     /**
      * Comparison operators for token count matching
@@ -96,6 +97,7 @@ public class TokenCountQueryBuilder extends AbstractQueryBuilder<TokenCountQuery
         this.text = in.readString();
         this.operator = Operator.valueOf(in.readString());
         this.analyzer = in.readOptionalString();
+        this.enablePositionIncrements = in.readOptionalBoolean();
     }
 
     @Override
@@ -104,6 +106,7 @@ public class TokenCountQueryBuilder extends AbstractQueryBuilder<TokenCountQuery
         out.writeString(text);
         out.writeString(operator.name());
         out.writeOptionalString(analyzer);
+        out.writeOptionalBoolean(enablePositionIncrements);
     }
 
     /**
@@ -151,6 +154,23 @@ public class TokenCountQueryBuilder extends AbstractQueryBuilder<TokenCountQuery
         return this;
     }
 
+    /**
+     * @return The enablePositionIncrements setting, or null if using the default
+     */
+    public Boolean enablePositionIncrements() {
+        return enablePositionIncrements;
+    }
+
+    /**
+     * Sets whether to use position increments when counting tokens.
+     * If true (default), counts positions which properly handles synonyms and stop words.
+     * If false, counts raw tokens (legacy behavior, not recommended).
+     */
+    public TokenCountQueryBuilder enablePositionIncrements(Boolean enablePositionIncrements) {
+        this.enablePositionIncrements = enablePositionIncrements;
+        return this;
+    }
+
     @Override
     protected void doXContent(XContentBuilder builder, Params params) throws IOException {
         builder.startObject(NAME);
@@ -159,6 +179,9 @@ public class TokenCountQueryBuilder extends AbstractQueryBuilder<TokenCountQuery
         builder.field("operator", operator.getName());
         if (analyzer != null) {
             builder.field("analyzer", analyzer);
+        }
+        if (enablePositionIncrements != null) {
+            builder.field("enable_position_increments", enablePositionIncrements);
         }
         boostAndQueryNameToXContent(builder);
         builder.endObject();
@@ -195,10 +218,55 @@ public class TokenCountQueryBuilder extends AbstractQueryBuilder<TokenCountQuery
             luceneAnalyzer = context.getIndexAnalyzers().getDefaultIndexAnalyzer();
         }
 
-        int tokenCount = TokenCountAnalyzer.countTokens(luceneAnalyzer, text);
+        // Get enablePositionIncrements setting
+        // Priority: 1) Explicitly set in query, 2) From field mapping, 3) Default to true
+        boolean usePositionIncrements;
+        if (this.enablePositionIncrements != null) {
+            // Explicitly set in query
+            usePositionIncrements = this.enablePositionIncrements;
+        } else {
+            // Try to get from field mapping
+            usePositionIncrements = getEnablePositionIncrementsFromMapping(context, fieldName);
+        }
+
+        int tokenCount = TokenCountAnalyzer.countTokens(luceneAnalyzer, text, usePositionIncrements);
 
         // Create the appropriate numeric range query based on the operator
-        return TokenCountQueryHelper.createQuery(fieldName, tokenCount, operator);
+        return TokenCountQueryHelper.createQuery(fieldName, tokenCount, operator, context);
+    }
+
+    /**
+     * Attempts to read the enable_position_increments setting from the field mapping.
+     * If the field is a token_count field, returns its enable_position_increments setting.
+     * Otherwise, returns the default value of true.
+     *
+     * Uses reflection to avoid compile-time dependency on the mapper-extras module.
+     */
+    private static boolean getEnablePositionIncrementsFromMapping(SearchExecutionContext context, String fieldName) {
+        try {
+            org.elasticsearch.index.mapper.Mapper mapper = context.getMappingLookup().getMapper(fieldName);
+            if (mapper == null) {
+                return true;
+            }
+
+            // Check if this is a TokenCountFieldMapper using reflection
+            // This avoids a compile-time dependency on the mapper-extras module
+            Class<?> mapperClass = mapper.getClass();
+            if ("TokenCountFieldMapper".equals(mapperClass.getSimpleName())) {
+                // Call the enablePositionIncrements() method via reflection
+                java.lang.reflect.Method method = mapperClass.getMethod("enablePositionIncrements");
+                Object result = method.invoke(mapper);
+                if (result instanceof Boolean) {
+                    return (Boolean) result;
+                }
+            }
+
+            // Not a token_count field, use default
+            return true;
+        } catch (Exception e) {
+            // If anything goes wrong (reflection fails, method doesn't exist, etc.), fall back to the default
+            return true;
+        }
     }
 
     @Override
@@ -206,12 +274,13 @@ public class TokenCountQueryBuilder extends AbstractQueryBuilder<TokenCountQuery
         return Objects.equals(fieldName, other.fieldName)
             && Objects.equals(text, other.text)
             && Objects.equals(operator, other.operator)
-            && Objects.equals(analyzer, other.analyzer);
+            && Objects.equals(analyzer, other.analyzer)
+            && Objects.equals(enablePositionIncrements, other.enablePositionIncrements);
     }
 
     @Override
     protected int doHashCode() {
-        return Objects.hash(fieldName, text, operator, analyzer);
+        return Objects.hash(fieldName, text, operator, analyzer, enablePositionIncrements);
     }
 
     @Override
@@ -232,6 +301,7 @@ public class TokenCountQueryBuilder extends AbstractQueryBuilder<TokenCountQuery
         String text = null;
         Operator operator = Operator.EQ;
         String analyzer = null;
+        Boolean enablePositionIncrements = null;
         String queryName = null;
         float boost = DEFAULT_BOOST;
 
@@ -249,6 +319,8 @@ public class TokenCountQueryBuilder extends AbstractQueryBuilder<TokenCountQuery
                     operator = Operator.fromString(parser.text());
                 } else if ("analyzer".equals(currentFieldName)) {
                     analyzer = parser.text();
+                } else if ("enable_position_increments".equals(currentFieldName)) {
+                    enablePositionIncrements = parser.booleanValue();
                 } else if (AbstractQueryBuilder.BOOST_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
                     boost = parser.floatValue();
                 } else if (AbstractQueryBuilder.NAME_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
@@ -278,6 +350,9 @@ public class TokenCountQueryBuilder extends AbstractQueryBuilder<TokenCountQuery
         queryBuilder.operator(operator);
         if (analyzer != null) {
             queryBuilder.analyzer(analyzer);
+        }
+        if (enablePositionIncrements != null) {
+            queryBuilder.enablePositionIncrements(enablePositionIncrements);
         }
         queryBuilder.boost(boost);
         queryBuilder.queryName(queryName);
